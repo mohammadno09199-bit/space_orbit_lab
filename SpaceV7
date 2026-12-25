@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Space Orbit Lab 7 — offline, local, standard-library Python 3.10+."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import math
+import sys
+import threading
+import webbrowser
+
+
+@dataclass(frozen=True)
+class Body:
+    radius: float  # mean radius, km
+    mu: float  # km³/s²
+
+
+BODIES = {
+    'earth': Body(6371.0, 398600.4418),
+    'moon': Body(1737.4, 4902.8001),
+    'mars': Body(3389.5, 42828.3752),
+}
+STEPS = 360
+MAX_BODY = 1024
+# Row order: seconds from periapsis, x/y from focus (km), altitude (km), speed (km/s).
+FIELDS = ('time_s', 'x_km', 'y_km', 'altitude_km', 'speed_km_s')
+
+
+def altitude(value: object) -> float:
+    if type(value) not in (int, float) or not 0 < value <= 10_000_000:
+        raise ValueError('ارتفاع‌ها باید عددی مثبت و حداکثر ۱۰ میلیون کیلومتر باشند.')
+    return float(value)
+
+
+def solve_kepler(mean: float, e: float) -> float:
+    """Try Newton from an upper bound, with bounded bisection as fallback."""
+    if e == 0 or mean in (0, math.pi):
+        return mean
+    lo, hi = mean, min(math.pi, mean + e)
+    angle = hi
+    for _ in range(8):
+        residual = angle - e * math.sin(angle) - mean
+        correction = residual / (1 - e * math.cos(angle))
+        if abs(correction) <= 2e-15:
+            return angle
+        if residual > 0:
+            hi = angle
+        else:
+            lo = angle
+        candidate = angle - correction
+        if not lo < candidate < hi:
+            break
+        angle = candidate
+    for _ in range(48):
+        mid = (lo + hi) * 0.5
+        if mid - e * math.sin(mid) < mean:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) * 0.5
+
+
+def central_body(key: str) -> Body:
+    if not isinstance(key, str) or key not in BODIES:
+        raise ValueError('جرم مرکزی را از فهرست انتخاب کن.')
+    return BODIES[key]
+
+
+def transfer(key: str, initial: float, target: float) -> dict:
+    """Ideal coplanar, impulsive Hohmann transfer between circular orbits."""
+    body = central_body(key)
+    initial, target = altitude(initial), altitude(target)
+    r1, r2 = body.radius + initial, body.radius + target
+    a = (r1 + r2) / 2
+    v1, v2 = math.sqrt(body.mu / r1), math.sqrt(body.mu / r2)
+    q = (target - initial) / (r1 + r2)
+    # Rationalized differences preserve precision when altitudes are close.
+    burn1 = v1 * q / (math.sqrt(1 + q) + 1)
+    burn2 = v2 * q / (math.sqrt(1 - q) + 1)
+    seconds = math.pi * math.sqrt(a**3 / body.mu) if q else 0.0
+    return dict(body=key, radius=body.radius, initial=initial, target=target,
+                r1=r1, r2=r2, a=a, b=math.sqrt(r1*r2), v1=v1, v2=v2,
+                burn1=burn1, burn2=burn2, total=abs(burn1)+abs(burn2), seconds=seconds)
+
+
+def simulate(key: str, peri: float, apo: float) -> dict:
+    body = central_body(key)
+    peri, apo = altitude(peri), altitude(apo)
+    if peri > apo:
+        raise ValueError('ارتفاع اوج نباید از ارتفاع حضیض کمتر باشد.')
+    rp, ra = body.radius + peri, body.radius + apo
+    a = (rp + ra) * 0.5
+    e = (apo - peri) / (2 * a)
+    b = math.sqrt(rp * ra)
+    period = math.tau * math.sqrt(a**3 / body.mu)
+    momentum = math.sqrt(body.mu / a) * b
+    speed_p, speed_a = momentum / rp, momentum / ra
+    rows = [(0.0, rp, 0.0, peri, speed_p)]
+    for i in range(1, STEPS // 2):
+        mean = math.tau * i / STEPS
+        anomaly = solve_kepler(mean, e)
+        # Half-angle form avoids subtracting nearly equal numbers near periapsis.
+        delta = 2 * a * math.sin(anomaly / 2)**2
+        x = rp - delta
+        y = b * math.sin(anomaly)
+        height = peri + e * delta
+        speed = math.sqrt(body.mu / a * (ra - e * delta) / (rp + e * delta))
+        rows.append((period * i / STEPS, x, y, height, speed))
+    second_half = [(period * i / STEPS, x, -y, h, v)
+                   for i, (_, x, y, h, v) in enumerate(reversed(rows[1:]), STEPS // 2 + 1)]
+    rows.append((period / 2, -ra, 0.0, apo, speed_a))
+    rows.extend(second_half)
+    rows.append((period, rp, 0.0, peri, speed_p))
+    return dict(body=key, radius=body.radius, peri=peri, apo=apo, a=a, b=b, e=e,
+                period=period, speed_p=speed_p, speed_a=speed_a, fields=FIELDS, rows=rows)
+
+
+TRANSIT_STEPS = 240
+TRANSIT_FIELDS = ('time_from_mid_hours', 'relative_flux', 'x_star_radii', 'y_star_radii')
+TRANSIT_LIMITS = {
+    'ratio': (0.001, 0.5), 'distance': (2, 2000), 'impact': (0, 3), 'days': (0.1, 1000),
+}
+
+
+def segment(angle: float) -> float:
+    """Unit circular segment area; series avoids cancellation for tiny angles."""
+    if angle < 0.01:
+        sq = angle * angle
+        return angle * sq * (2 / 3 - sq * (2 / 15 - sq * (4 / 315 - sq * 2 / 2835)))
+    return angle - math.sin(angle) * math.cos(angle)
+
+
+def blocked_fraction(d: float, k: float) -> float:
+    """Overlap of a unit-radius uniform stellar disk and an opaque planet."""
+    if d >= 1 + k:
+        return 0.0
+    if d <= 1 - k:
+        return k * k
+    # Half the Heron product gives d times the height of the common chord.
+    area_term = 0.5 * math.sqrt((1 + k - d) * (1 + k + d) * (d - (1 - k)) * (d + (1 - k)))
+    planet_x = 0.5 * ((d - 1) * (d + 1) + k * k)
+    star_angle = math.atan2(area_term, d * d - planet_x)
+    planet_angle = math.atan2(area_term, planet_x)
+    return min(k * k, (segment(star_angle) + k * k * segment(planet_angle)) / math.pi)
+
+
+def transit(ratio: float, distance: float, impact: float, days: float) -> dict:
+    """Synthetic circular-orbit transit around a spherical, uniform star."""
+    for name, val in zip(TRANSIT_LIMITS, (ratio, distance, impact, days)):
+        lo, hi = TRANSIT_LIMITS[name]
+        if type(val) not in (int, float) or not lo <= val <= hi:
+            raise ValueError('ورودی گذر عددی نیست یا خارج از محدودهٔ مشخص‌شده است.')
+    if impact >= distance:
+        raise ValueError('فاصلهٔ تصویری در میانه باید کمتر از شعاع مدار باشد.')
+
+    def contact(radius: float) -> float:
+        if impact >= radius:
+            return 0.0
+        return math.atan2(math.sqrt((radius-impact)*(radius+impact)),
+                          math.sqrt((distance-radius)*(distance+radius)))
+
+    def hours(angle: float) -> float:
+        return angle * (days * 24 / math.tau)
+
+    outer, inner = contact(1 + ratio), contact(1 - ratio)
+    depth = blocked_fraction(impact, ratio)
+    # Add baseline before and after contact; keep a useful view for grazing/missed events.
+    window = 1.25 * outer if outer else math.asin((1 + ratio) / distance)
+    half = TRANSIT_STEPS // 2
+    forward = []
+    for i in range(half + 1):
+        angle = window * i / half
+        x, y = distance * math.sin(angle), impact * math.cos(angle)
+        flux = 1.0 - (depth if i == 0 else blocked_fraction(math.hypot(x, y), ratio) if angle < outer else 0.0)
+        forward.append((hours(angle), flux, x, y))
+    rows = [(-t, f, -x, y) for t, f, x, y in reversed(forward[1:])] + forward
+    return dict(ratio=ratio, distance=distance, impact=impact, days=days, depth=depth,
+                duration_hours=hours(2 * outer), full_hours=hours(2 * inner),
+                kind='none' if not outer else 'full' if impact <= 1-ratio else 'grazing',
+                fields=TRANSIT_FIELDS, rows=rows)
+
+
+SEASON_FIELDS = ('orbital_phase_deg', 'solar_declination_deg', 'daylight_hours', 'noon_sun_altitude_deg')
+
+
+def daylight(latitude: float, declination: float) -> float:
+    """Geometric daylight, measured with the centre of the Sun above the horizon."""
+    if abs(latitude) == 90:
+        product = latitude * declination
+        # At exact equinox the point Sun stays on the horizon; mark the limiting convention.
+        return 24.0 if product > 0 else 0.0 if product < 0 else 12.0
+    threshold = -math.tan(math.radians(latitude)) * math.tan(math.radians(declination))
+    return (24 / math.pi) * math.acos(max(-1.0, min(1.0, threshold)))
+
+
+def seasons(latitude: float, tilt: float) -> dict:
+    """Sample a circular Earth-like orbit in one-degree steps from northward equinox."""
+    if type(latitude) not in (int, float) or not -90 <= latitude <= 90:
+        raise ValueError('عرض جغرافیایی باید بین منفی ۹۰ و مثبت ۹۰ درجه باشد.')
+    if type(tilt) not in (int, float) or not 0 <= tilt <= 45:
+        raise ValueError('انحراف محور باید بین صفر و ۴۵ درجه باشد.')
+    sin_tilt = math.sin(math.radians(tilt))
+    rows = []
+    for phase in range(361):
+        dec = (0.0 if phase % 180 == 0 else tilt if phase == 90 else -tilt if phase == 270
+               else math.degrees(math.asin(sin_tilt * math.sin(math.radians(phase)))))
+        rows.append((phase, dec, daylight(latitude, dec), 90 - abs(latitude - dec)))
+    return dict(latitude=latitude, tilt=tilt, fields=SEASON_FIELDS, rows=rows)
+
+
+AU_KM = 149_597_870.7
+SUN_MU = 132_712_440_041.9394
+LIGHT_KM_S = 299_792.458
+DAY_S = 86_400
+MARS_ORBIT_AU = 1.523679
+MISSION_STEPS = 180
+MISSION_FIELDS = ('day', 'earth_x_au', 'earth_y_au', 'mars_x_au', 'mars_y_au',
+                  'probe_x_au', 'probe_y_au', 'range_km', 'one_way_min', 'round_trip_min')
+
+
+def mars_mission(earth_alt: float, mars_alt: float) -> dict:
+    """Circular, coplanar Earth–Mars Hohmann trip with patched-conic burn estimates."""
+    if any(type(v) not in (int, float) or not 100 <= v <= 100_000
+           for v in (earth_alt, mars_alt)):
+        raise ValueError('هر ارتفاع باید بین ۱۰۰ و ۱۰۰٬۰۰۰ کیلومتر باشد.')
+    r1, r2 = AU_KM, MARS_ORBIT_AU * AU_KM
+    a = (r1 + r2) / 2
+    e = (r2 - r1) / (r2 + r1)
+    b_au = math.sqrt(r1 * r2) / AU_KM
+    n1, n2 = math.sqrt(SUN_MU / r1**3), math.sqrt(SUN_MU / r2**3)
+    seconds = math.pi * math.sqrt(a**3 / SUN_MU)
+    phase = math.pi - n2 * seconds
+    # Differences between planet and heliocentric transfer speeds at the apsides.
+    depart_excess = math.sqrt(SUN_MU / r1) * (math.sqrt(1 + e) - 1)
+    arrive_excess = math.sqrt(SUN_MU / r2) * (1 - math.sqrt(1 - e))
+
+    def local_burn(key: str, height: float, excess: float) -> float:
+        body = BODIES[key]
+        circular_sq = body.mu / (body.radius + height)
+        return math.sqrt(excess**2 + 2 * circular_sq) - math.sqrt(circular_sq)
+
+    rows = []
+    for i in range(MISSION_STEPS + 1):
+        f = i / MISSION_STEPS
+        t = seconds * f
+        ex, ey = math.cos(n1 * t), math.sin(n1 * t)
+        if i == MISSION_STEPS:
+            mx, my = -MARS_ORBIT_AU, 0.0
+            px, py = mx, my
+        else:
+            mx = MARS_ORBIT_AU * math.cos(phase + n2 * t)
+            my = MARS_ORBIT_AU * math.sin(phase + n2 * t)
+            u = solve_kepler(math.pi * f, e)
+            px, py = 1 - (1 + MARS_ORBIT_AU) * math.sin(u / 2)**2, b_au * math.sin(u)
+        distance = math.hypot(px - ex, py - ey) * AU_KM
+        one_way = distance / LIGHT_KM_S / 60
+        rows.append((t / DAY_S, ex, ey, mx, my, px, py, distance, one_way, 2 * one_way))
+    return dict(days=seconds / DAY_S, phase_deg=math.degrees(phase),
+                synodic_days=math.tau / (n1 - n2) / DAY_S, mars_au=MARS_ORBIT_AU,
+                depart_dv=local_burn('earth', earth_alt, depart_excess),
+                capture_dv=local_burn('mars', mars_alt, arrive_excess),
+                fields=MISSION_FIELDS, rows=rows)
+
+
+PAGE = '''<!doctype html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>آزمایشگاه مدار فضا | نسخهٔ ۷</title>
+<style>
+:root{color-scheme:dark;--bg:#08111f;--panel:#111d2c;--line:#2a3d53;--text:#eef5ff;--muted:#b3c4d8;--mint:#63e7d4;--amber:#ffd084;--violet:#c8b1ff}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 75% 0%,#172f43,transparent 34rem),var(--bg);color:var(--text);font:16px/1.65 Tahoma,Arial,sans-serif}
+main{max-width:1130px;margin:auto;padding:clamp(14px,4vw,42px)}header{margin-bottom:20px}h1,h2,p{margin:0}h1{font-size:clamp(1.8rem,5vw,3rem);line-height:1.35;margin-block:8px}h2{font-size:1.1rem}a{color:var(--mint)}small,.muted{color:var(--muted)}
+.badge{display:inline-block;font:700 11px/1.2 Arial,sans-serif;letter-spacing:.15em;color:var(--mint);border:1px solid var(--line);padding:8px 10px;border-radius:99px}
+.layout{display:grid;grid-template-columns:minmax(230px,300px) minmax(0,1fr);gap:14px;align-items:start}.stack{display:grid;gap:14px;min-width:0}.panel{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;min-width:0}.line{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.controls{display:grid;gap:10px;margin-top:12px}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}label{display:grid;gap:4px;font-size:.86rem;color:var(--muted);min-width:0}
+input,select,button{font:inherit}input:not([type=range]),select,button{border:1px solid var(--line);background:#091524;color:var(--text);border-radius:9px;padding:7px 10px;min-height:42px;min-width:0}select,input:not([type=range]){width:100%}button{cursor:pointer}button:disabled{opacity:.5;cursor:default}button:hover:enabled{border-color:var(--mint)}:focus-visible{outline:2px solid var(--amber);outline-offset:2px}.primary{background:var(--mint);color:#09211f;font-weight:bold;border:0}.save{font-size:.85rem}.status{font-size:.85rem;color:var(--muted);min-height:1.45em}.status.error{color:#ffb0ad}
+.metric{border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:#0c1726}.metric small{display:block;font-size:.78rem}.metric b,output{direction:ltr;unicode-bidi:isolate;font-variant-numeric:tabular-nums}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));gap:8px;margin-top:12px}
+svg{display:block;width:100%;height:auto;direction:ltr}#orb{background:#091422;border:1px solid var(--line);border-radius:12px;margin:10px 0}#orb text,#plot text{fill:var(--muted);font:14px Arial,sans-serif}.legend{display:flex;gap:12px;flex-wrap:wrap;font-size:.82rem;color:var(--muted)}.legend span::before{content:'●';margin-inline-end:5px;color:var(--dot)}
+.transport{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}input[type=range]{flex:1;min-width:115px;direction:ltr;accent-color:var(--mint);cursor:pointer}details a{display:inline-block;margin:6px 0 0 12px}footer{font-size:.83rem;color:var(--muted);margin-top:14px}summary{cursor:pointer}
+[hidden]{display:none!important}.toggle{display:flex;align-items:center;gap:8px}.toggle input{accent-color:var(--violet);width:18px;height:18px}.transfer{margin-top:14px}.transfer-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:16px;align-items:start}.transfer svg{margin-top:12px;border:1px solid var(--line);background:#091422;border-radius:12px}.transfer-form{max-width:32rem}.transfer-note{margin-top:8px}.signed{overflow-wrap:anywhere}
+#transit-lab{margin-top:14px}#transit-sky,#transit-plot{background:#091422;border:1px solid var(--line);border-radius:12px;margin-top:10px}#transit-plot text{fill:var(--muted);font:15px Arial,sans-serif}#transit-time{width:100%;margin:8px 0}#transit-help{display:block;margin-top:8px}
+.modules{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:16px}.modules a{display:grid;place-items:center;text-align:center;min-height:46px;padding:5px;border:1px solid var(--line);border-radius:10px;background:#0c1726;text-decoration:none;font-size:.88rem}.modules a[aria-current]{background:#143139;color:var(--mint);border-color:var(--mint);font-weight:bold}.viz{background:#091422;border:1px solid var(--line);border-radius:12px;margin:10px 0}.viz text{fill:var(--muted);font:15px Arial,sans-serif}.season-controls{gap:8px}.season-controls button{flex:1 1 auto}#season-phase{width:100%;margin:10px 0}input[type=range]{min-height:28px}#orb,#plot,#season-plot{overflow:hidden}#orb :is(ellipse,line),#plot polyline,.viz polyline{vector-effect:non-scaling-stroke}.status:empty{min-height:0}
+.modules{grid-template-columns:repeat(5,minmax(0,1fr))}.pair{grid-template-columns:repeat(2,minmax(0,1fr))}.metric{overflow-wrap:anywhere}.mission-tag{display:inline-block;color:var(--amber);font-size:.8rem;font-weight:bold}.mission-layout{margin-block:14px}.mission-steps{margin-top:8px}.mission-steps button{flex:1 1 auto}#mission-time{width:100%;margin:4px 0}#mission-sky [stroke],#mission-plot [stroke]{vector-effect:non-scaling-stroke}
+@media(max-width:820px){.layout,.transfer-grid{grid-template-columns:minmax(0,1fr)}.panel{padding:12px}.modules{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:500px){main{padding:12px}.modules{grid-template-columns:repeat(2,minmax(0,1fr))}input[type=number],select{font-size:16px}.transport input[type=range]{flex:1 1 100%;margin-inline:0}.metric{overflow-wrap:anywhere}}
+</style></head><body><main>
+<header><span class="badge" dir="ltr">SPACE ORBIT LAB / V7 · OFFLINE</span><h1>آزمایشگاه مدار فضا</h1><p class="muted">از مدار ماهواره‌ها و گذر سیاره‌های فراخورشیدی تا سفر زمین به مریخ.</p></header>
+<noscript>برای تعامل با داشبورد، جاوااسکریپت مرورگر را فعال کن.</noscript>
+<nav class="modules" aria-label="بخش‌های آزمایشگاه"><a href="#orbit-lab" aria-current="location">مدار ماهواره</a><a href="#transfer-lab">انتقال مداری</a><a href="#transit-lab">گذر فراخورشیدی</a><a href="#season-lab">فصل‌ها و طول روز</a><a href="#mission-lab">سفر به مریخ</a></nav>
+<div class="layout" id="orbit-lab">
+<aside class="stack">
+<section class="panel"><h2>تنظیم مدار</h2>
+<form id="setup" class="controls">
+<label>سناریوی آموزشی<select id="preset"><option value="custom">سفارشی</option><option value="iss" selected>مدار دایره‌ای هم‌ارتفاع تقریبی ایستگاه فضایی</option><option value="lunar">مدار دایره‌ای نزدیک ماه</option><option value="mars">مدار بیضی آزمایشی مریخ</option></select></label>
+<label>جرم مرکزی<select id="body"><option value="earth">زمین</option><option value="moon">ماه</option><option value="mars">مریخ</option></select></label>
+<div class="pair"><label>حضیض (km)<input id="peri" type="number" dir="ltr" step="any" max="10000000" value="400" required></label><label>اوج (km)<input id="apo" type="number" dir="ltr" step="any" max="10000000" value="400" required></label></div>
+<small>ارتفاع‌ها از سطح میانگین جرم مرکزی‌اند؛ حضیض نزدیک‌ترین و اوج دورترین نقطهٔ مدار است.</small>
+<label class="toggle"><input id="compare" type="checkbox"> افزودن مدار مقایسه‌ای</label>
+<div id="comparison-inputs" class="pair" hidden><label>حضیض دوم (km)<input id="peri2" type="number" dir="ltr" step="any" max="10000000" value="700" disabled required></label><label>اوج دوم (km)<input id="apo2" type="number" dir="ltr" step="any" max="10000000" value="1500" disabled required></label></div>
+<button id="apply" class="primary" type="submit">محاسبهٔ مدار</button>
+<p id="status" class="status" role="status"></p>
+</form></section>
+<section class="panel"><h2>خلاصهٔ مدار</h2><div class="metrics">
+<div class="metric"><small>دورهٔ گردش</small><b id="period">—</b></div>
+<div class="metric"><small>خروج از مرکز</small><b id="ecc">—</b></div>
+<div class="metric"><small>سرعت حضیض</small><b id="vp">—</b></div>
+<div class="metric"><small>سرعت اوج</small><b id="va">—</b></div>
+<div id="reference-metric" class="metric" hidden><small>دورهٔ مدار دوم</small><b id="period2">—</b></div>
+</div></section>
+<section class="panel"><details><summary>منابع ناسا و JPL (آنلاین)</summary>
+<a href="https://www.nasa.gov/international-space-station/" target="_blank" rel="noopener noreferrer">ایستگاه فضایی بین‌المللی</a>
+<a href="https://science.nasa.gov/moon/" target="_blank" rel="noopener noreferrer">کاوش ماه</a>
+<a href="https://science.nasa.gov/mars/" target="_blank" rel="noopener noreferrer">کاوش مریخ</a>
+<a href="https://ssd.jpl.nasa.gov/planets/phys_par.html" target="_blank" rel="noopener noreferrer">پارامترهای فیزیکی سیاره‌ها</a>
+</details></section></aside>
+<div class="stack"><section class="panel">
+<div class="line"><h2 id="view-title">نمای مدار</h2><button id="export" class="save" type="button" disabled>CSV مدار اصلی</button><button id="export2" class="save" type="button" hidden>CSV مدار دوم</but
